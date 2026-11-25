@@ -1,0 +1,406 @@
+import csv
+import json
+import os
+import re
+from pathlib import Path
+from typing import Optional
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+from sqlmodel import Session, select
+
+from app.database import ChatMessage, Ticket, compute_due_at, utc_now
+
+KB_PATH = Path(__file__).resolve().parent.parent / "data" / "it_kb.csv"
+
+TEAM_BY_CATEGORY: dict[str, str] = {
+    "Network & Access": "Network & Security Ops",
+    "Email & Account": "Identity & Messaging Ops",
+    "Hardware & Peripherals": "Workplace & Endpoint Support",
+    "Onboarding & SIM": "Service Desk & Telecom Ops",
+    "General IT": "General IT & Operations",
+}
+
+
+def resolve_assigned_team(category: str) -> str:
+    return TEAM_BY_CATEGORY.get(category, "General IT & Operations")
+
+
+def _normalize_text(text: str) -> str:
+    tr_map = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+    cleaned = text.translate(tr_map).lower()
+    return re.sub(r"[^a-z0-9\s]", " ", cleaned)
+
+
+def build_quick_replies(category: str, escalated: bool, resolved_chat: bool = False) -> list[str]:
+    if escalated:
+        return ["Açık Kayıtlarımı Gör", "Yeni Sorun Bildir"]
+    if resolved_chat:
+        return ["Yeni Sorun Bildir", "Açık Kayıtlarımı Gör"]
+
+    chips_by_category: dict[str, list[str]] = {
+        "Network & Access": [
+            "Wi-Fi bağlı ama internete/VPN'e çıkmıyor",
+            "Çözülmedi, kayıt aç",
+            "Sorunum çözüldü",
+        ],
+        "Onboarding & SIM": [
+            "SIM / eSIM hiç çekmiyor",
+            "PIN / PUK kodu soruyor",
+            "Çözülmedi, kayıt aç",
+        ],
+        "Email & Account": [
+            "Şifremi unuttum / hesabım kilitlendi",
+            "2FA / doğrulama kodu gelmiyor",
+            "Çözülmedi, kayıt aç",
+        ],
+        "Hardware & Peripherals": [
+            "Yeniden başlattım ama sorun sürüyor",
+            "Çözülmedi, kayıt aç",
+            "Sorunum çözüldü",
+        ],
+    }
+    return chips_by_category.get(
+        category,
+        ["Çözülmedi, kayıt aç", "Açık Kayıtlarımı Gör", "Sorunum çözüldü"],
+    )
+
+
+class LLMClassification(BaseModel):
+    category: str = Field(
+        ...,
+        examples=[
+            "Network & Access",
+            "Email & Account",
+            "Hardware & Peripherals",
+            "Onboarding & SIM",
+            "General IT",
+        ],
+    )
+    priority: str = Field(..., examples=["Low", "Medium", "High", "Critical"])
+    summary: str = Field(..., examples=["VPN Bağlantı Hatası"])
+    steps: list[str] = Field(..., min_length=2, max_length=5)
+    agent_brief: str = Field(
+        default="Kullanıcı temel adımları denedi; servis logları, oturum durumu ve yetki/donanım koşulları incelenmeli.",
+        max_length=450,
+    )
+
+
+def load_kb() -> list[dict]:
+    if not KB_PATH.exists():
+        return []
+    with KB_PATH.open("r", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def fallback_kb_match(message: str, history_text: str) -> dict:
+    combined = _normalize_text(f"{history_text} {message}")
+    tokens = set(combined.split())
+    kb_items = load_kb()
+
+    best_item = None
+    best_score = 0
+
+    for item in kb_items:
+        raw_keywords = [
+            _normalize_text(k).strip()
+            for k in item.get("issue_keywords", "").split(",")
+            if k.strip()
+        ]
+        score = 0
+        for kw in raw_keywords:
+            if not kw:
+                continue
+            if kw in combined:
+                score += 2
+            elif any(
+                tok.startswith(kw) or kw.startswith(tok)
+                for tok in tokens
+                if len(tok) >= 3
+            ):
+                score += 1
+
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    if best_item and best_score > 0:
+        raw_steps = [
+            s.strip()
+            for s in best_item["solution_steps"].split("|")
+            if s.strip()
+        ]
+        steps = raw_steps + [
+            "İşe yaramazsa 'Çözülmedi, kayıt aç' butonuna basabilir veya 'çözülmedi' yazabilirsiniz."
+        ]
+        return {
+            "category": best_item["category"],
+            "priority": best_item["default_priority"],
+            "summary": best_item["summary"],
+            "steps": steps,
+            "agent_brief": (
+                f"KB eşleşmesi ({best_item['category']}). Olası kök neden: {best_item['summary']} "
+                f"ile ilgili bağlantı/oturum veya yapılandırma problemi. İlk kontrol: {raw_steps[0] if raw_steps else 'Logları inceleyin.'}"
+            ),
+        }
+
+    if any(
+        w in tokens
+        for w in {"sim", "esim", "hat", "sebeke", "pin", "puk", "arama", "sms", "operator"}
+    ):
+        return {
+            "category": "Onboarding & SIM",
+            "priority": "High",
+            "summary": "SIM Kart ve Kurumsal Hat Sorunu",
+            "steps": [
+                "Cihazda Uçak Modunu 10 saniye açıp kapatın ve şebeke/operatör seçimini Otomatik moda alın.",
+                "SIM kart yuvasını kontrol edin veya cihazda eSIM profilinin aktif ve seçili olduğunu doğrulayın.",
+                "PIN/PUK kilidi veya hat askıda kalma durumu varsa 'Çözülmedi, kayıt aç' ile destek kaydı oluşturun.",
+            ],
+            "agent_brief": "Kurumsal SIM/eSIM/hat sorunu bildirildi; operatör hat durumu, SIM/eSIM profili ve PIN/PUK kilidi kontrol edilmeli.",
+        }
+
+    clean_msg = message.strip()
+    return {
+        "category": "General IT",
+        "priority": "Medium",
+        "summary": f"IT Destek Talebi: {clean_msg[:45]}",
+        "steps": [
+            f"'{clean_msg}' sorununun yaşandığı uygulama veya cihazda ağ bağlantısını ve oturum durumunu kontrol edin.",
+            "Uygulamayı tamamen kapatıp açın veya cihazı yeniden başlatarak sorunun tekrarlayıp tekrarlamadığını test edin.",
+            "Devam ederse 'Çözülmedi, kayıt aç' butonuna basarak IT ekibine kayıt iletebilirsiniz.",
+        ],
+        "agent_brief": f"Özel talep ('{clean_msg[:80]}'); kullanıcıdan hata kodu, cihaz/OS bilgisi ve etkilenen kapsam netleştirilmeli.",
+    }
+
+
+def classify_with_gemini(message: str, history_text: str) -> Optional[dict]:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return None
+
+    kb_rows = load_kb()
+    kb_context = json.dumps(kb_rows, ensure_ascii=False)
+
+    prompt = f"""
+Sen canlı destek hattında çalışan kıdemli bir kurumsal IT Service Desk uzmanısın (Trendyol/kurumsal canlı destek üslubu gibi nazik, net, samimi ama profesyonel). Kullanıcının bildirdiği sorunu analiz edip adım adım çözüme götüren Türkçe yanıtlar üreteceksin.
+
+Kategoriler:
+- "Network & Access": VPN, Wi-Fi, internet, ağ/şebeke, DNS, firewall veya uzak erişim sorunları
+- "Email & Account": Outlook, kurumsal e-posta, hesap kilidi, parola sıfırlama, 2FA/MFA, oturum sorunları
+- "Hardware & Peripherals": Laptop, masaüstü, yazıcı, monitör, klavye, mouse, şarj/batarya, ses/görüntü donanım arızaları
+- "Onboarding & SIM": Yeni işe başlayan kullanıcı talepleri, SIM kart, eSIM, PIN/PUK, kurumsal hat/operatör aktivasyonu
+- "General IT": Yukarıdaki 4 kategoriye tam girmeyen kurumsal yazılım veya destek talepleri
+
+Bilgi Tabanı (KB):
+{kb_context}
+
+Önceki Kullanıcı Mesajları:
+{history_text or "Yok"}
+
+Kullanıcının Son Mesajı:
+{message}
+
+Yazım ve Sınıflandırma Kuralları:
+1. Konuya göre en doğru `category` değerini seç ("SIM kart", "eSIM", "hat", "PIN/PUK", "operatör" için kesinlikle "Onboarding & SIM").
+2. Etki ve aciliyete göre `priority` değerini ("Low", "Medium", "High", "Critical") belirle.
+3. `summary` alanını Türkçe, net ve öz (3-7 kelime) yaz.
+4. `steps` listesine 3-4 adet, kısa, anlaşılır ve sırayla uygulanabilir canlı destek adımı yaz; son adımda düzelmezse "Çözülmedi, kayıt aç" diyerek kayıt oluşturabileceğini nazikçe belirt.
+5. `agent_brief` alanına destek ekibi için olası kök neden ve ilk kontrol noktalarını özetleyen net bir Türkçe not yaz.
+6. Tüm metinlerde düzgün Türkçe karakter (ç, ğ, ı, İ, ö, ş, ü) kullan.
+"""
+
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=LLMClassification,
+                temperature=0.25,
+            ),
+        )
+        if response.text:
+            parsed = LLMClassification.model_validate_json(response.text)
+            return parsed.model_dump()
+    except Exception:
+        return None
+
+    return None
+
+
+def process_helpdesk_turn(
+    session: Session,
+    session_id: str,
+    employee_name: str,
+    message: str,
+) -> dict:
+    recent_msgs = session.exec(
+        select(ChatMessage)
+        .where(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.id.desc())
+        .limit(8)
+    ).all()
+    recent_msgs = list(reversed(recent_msgs))
+
+    user_msg = ChatMessage(
+        session_id=session_id,
+        employee_name=employee_name,
+        role="user",
+        content=message,
+    )
+    session.add(user_msg)
+    session.commit()
+
+    norm_msg = _normalize_text(message).strip()
+
+    # 1) Kullanıcı açık kayıtlarını / durumunu soruyorsa
+    if any(k in norm_msg for k in {"kayitlarim", "acik kayit", "durum", "inc "}):
+        open_tickets = session.exec(
+            select(Ticket)
+            .where(Ticket.status == "Open")
+            .order_by(Ticket.id.desc())
+            .limit(5)
+        ).all()
+        if open_tickets:
+            lines = [
+                f"{t.ticket_code} — {t.summary} ({t.assigned_team}, {t.priority})"
+                for t in open_tickets
+            ]
+            reply_steps = ["İşte şu an açık olan destek kayıtların:"] + lines
+        else:
+            reply_steps = [
+                "Şu an açık bir destek kaydın görünmüyor.",
+                "Yeni bir sorun yaşarsan buradan yazabilirsin.",
+            ]
+        assistant_msg = ChatMessage(
+            session_id=session_id,
+            employee_name=employee_name,
+            role="assistant",
+            content=" ".join(reply_steps),
+        )
+        session.add(assistant_msg)
+        session.commit()
+        return {
+            "session_id": session_id,
+            "reply_steps": reply_steps,
+            "category": "General IT",
+            "priority": "Low",
+            "escalated_to_ticket": False,
+            "ticket_id": None,
+            "quick_replies": ["Yeni Sorun Bildir", "Çözülmedi, kayıt aç"],
+        }
+
+    # 2) Kullanıcı sorunun çözüldüğünü belirtiyorsa
+    resolved_triggers = {"sorunum cozuldu", "cozuldu", "hallettim", "tesekkurler", "sagol", "saol"}
+    if norm_msg in resolved_triggers or any(
+        norm_msg.startswith(t + " ") for t in resolved_triggers
+    ):
+        reply_steps = [
+            f"Harika {employee_name}, sorunun çözüldüğüne çok sevindim!",
+            "Başka bir konuda desteğe ihtiyacın olursa buradayım.",
+        ]
+        assistant_msg = ChatMessage(
+            session_id=session_id,
+            employee_name=employee_name,
+            role="assistant",
+            content=" ".join(reply_steps),
+        )
+        session.add(assistant_msg)
+        session.commit()
+        return {
+            "session_id": session_id,
+            "reply_steps": reply_steps,
+            "category": "General IT",
+            "priority": "Low",
+            "escalated_to_ticket": False,
+            "ticket_id": None,
+            "quick_replies": build_quick_replies("General IT", escalated=False, resolved_chat=True),
+        }
+
+    # 3) Normal triage veya ticket eskalasyonu
+    user_history_msgs = [
+        m.content.strip()
+        for m in recent_msgs
+        if m.role == "user" and m.content.strip()
+    ]
+    history_text = " ".join(user_history_msgs)
+    triage_data = classify_with_gemini(message, history_text) or fallback_kb_match(
+        message, history_text
+    )
+
+    escalate_triggers = [
+        "cozulmedi",
+        "ticket",
+        "kayit ac",
+        "devam ediyor",
+        "olmadi",
+    ]
+    should_escalate = any(t in norm_msg for t in escalate_triggers)
+
+    ticket_id = None
+    if should_escalate:
+        prior_user_issues = " | ".join(user_history_msgs)
+        if (
+            prior_user_issues
+            and message.strip().lower() not in prior_user_issues.lower()
+        ):
+            full_issue = f"{prior_user_issues} | Son mesaj: {message.strip()}"
+        else:
+            full_issue = prior_user_issues or message.strip()
+
+        now = utc_now()
+        sla_hours, due_at = compute_due_at(triage_data["priority"], now)
+        assigned_team = resolve_assigned_team(triage_data["category"])
+
+        ticket = Ticket(
+            ticket_code="PENDING",
+            session_id=session_id,
+            employee_name=employee_name,
+            category=triage_data["category"],
+            assigned_team=assigned_team,
+            priority=triage_data["priority"],
+            sla_hours=sla_hours,
+            due_at=due_at,
+            summary=triage_data["summary"],
+            issue_description=full_issue,
+            agent_brief=triage_data.get("agent_brief", ""),
+            status="Open",
+            created_at=now,
+        )
+        session.add(ticket)
+        session.commit()
+        session.refresh(ticket)
+
+        ticket.ticket_code = f"INC-{1000 + (ticket.id or 1)}"
+        session.add(ticket)
+        session.commit()
+        session.refresh(ticket)
+
+        ticket_id = ticket.id
+        reply_steps = [
+            f"Sorununuz için {ticket.ticket_code} (#{ticket.id}) numaralı destek kaydını hemen oluşturdum.",
+            f"İlgili ekip ({ticket.assigned_team}) {ticket.sla_hours} saatlik SLA süresi içinde inceleyecek.",
+        ]
+    else:
+        reply_steps = triage_data["steps"]
+
+    assistant_msg = ChatMessage(
+        session_id=session_id,
+        employee_name=employee_name,
+        role="assistant",
+        content=" ".join(reply_steps),
+    )
+    session.add(assistant_msg)
+    session.commit()
+
+    return {
+        "session_id": session_id,
+        "reply_steps": reply_steps,
+        "category": triage_data["category"],
+        "priority": triage_data["priority"],
+        "escalated_to_ticket": should_escalate,
+        "ticket_id": ticket_id,
+        "quick_replies": build_quick_replies(triage_data["category"], escalated=should_escalate),
+    }

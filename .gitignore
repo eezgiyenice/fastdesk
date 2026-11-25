@@ -1,0 +1,16 @@
+# Ortam degiskenleri ve API anahtarlari
+.env
+
+# Sanal ortam ve Python onbellekleri
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Yerel SQLite veritabani
+*.db
+*.sqlite3
+
+# Editor ve sistem dosyalari
+.vscode/
+.DS_Store

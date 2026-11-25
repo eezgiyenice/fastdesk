@@ -1,0 +1,92 @@
+import pytest
+from fastapi.testclient import TestClient
+from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel.pool import StaticPool
+
+from app.database import get_session
+from app.main import app
+
+
+@pytest.fixture(name="client")
+def client_fixture():
+    test_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(test_engine)
+
+    def override_get_session():
+        with Session(test_engine) as session:
+            yield session
+
+    app.dependency_overrides[get_session] = override_get_session
+    with TestClient(app) as client:
+        yield client
+    app.dependency_overrides.clear()
+
+
+def test_health_check(client: TestClient):
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+
+def test_chat_triage_and_auto_escalation(client: TestClient):
+    # 1. Ilk mesaj: KB veya AI uzerinden cozum adimlari donmeli, ticket acilmamali
+    res1 = client.post(
+        "/api/v1/helpdesk/chat",
+        json={
+            "session_id": "test-session-1",
+            "employee_name": "Ezgi Yenice",
+            "message": "VPN baglanmiyor, ag erisimi yok.",
+        },
+    )
+    assert res1.status_code == 200
+    data1 = res1.json()
+    assert data1["escalated_to_ticket"] is False
+    assert data1["ticket_id"] is None
+    assert len(data1["reply_steps"]) >= 1
+
+    # 2. Ikinci mesaj: 'cozulmedi' dendiginde otomatik ticket olusturulmali
+    res2 = client.post(
+        "/api/v1/helpdesk/chat",
+        json={
+            "session_id": "test-session-1",
+            "employee_name": "Ezgi Yenice",
+            "message": "Adimlari denedim ama cozulmedi.",
+        },
+    )
+    assert res2.status_code == 200
+    data2 = res2.json()
+    assert data2["escalated_to_ticket"] is True
+    assert data2["ticket_id"] == 1
+
+    # 3. Sohbet gecmisi 4 mesaj icermeli (2 user + 2 assistant)
+    hist_res = client.get("/api/v1/helpdesk/sessions/test-session-1/history")
+    assert hist_res.status_code == 200
+    assert len(hist_res.json()) == 4
+
+
+def test_ticket_lifecycle_and_stats(client: TestClient):
+    client.post(
+        "/api/v1/helpdesk/chat",
+        json={
+            "session_id": "test-session-2",
+            "employee_name": "Kerem Demir",
+            "message": "Yazici calismiyor, ticket ac lutfen.",
+        },
+    )
+
+    stats_before = client.get("/api/v1/tickets/stats").json()
+    assert stats_before["total_tickets"] == 1
+    assert stats_before["open_tickets"] == 1
+    assert stats_before["resolved_tickets"] == 0
+
+    patch_res = client.patch("/api/v1/tickets/1", json={"status": "Resolved"})
+    assert patch_res.status_code == 200
+    assert patch_res.json()["status"] == "Resolved"
+
+    stats_after = client.get("/api/v1/tickets/stats").json()
+    assert stats_after["open_tickets"] == 0
+    assert stats_after["resolved_tickets"] == 1
