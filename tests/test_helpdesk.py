@@ -171,3 +171,18 @@ def test_ticket_uses_latest_issue_and_returns_quick_replies(client: TestClient, 
 
     stats = client.get("/api/v1/tickets/stats").json()
     assert stats["total_tickets"] == 2  # yazici + SIM
+
+
+def test_each_quick_reply_gets_its_own_answer():
+    from app.triage_service import fallback_kb_match
+
+    chips = [
+        "Şifremi unuttum / hesabım kilitlendi",
+        "2FA / doğrulama kodu gelmiyor",
+        "Wi-Fi bağlı ama internete/VPN'e çıkmıyor",
+        "SIM / eSIM hiç çekmiyor",
+        "PIN / PUK kodu soruyor",
+        "Outlook senkronize olmuyor",
+    ]
+    summaries = {fallback_kb_match(c, "")["summary"] for c in chips}
+    assert len(summaries) == len(chips)
