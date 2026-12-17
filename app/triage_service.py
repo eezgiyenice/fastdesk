@@ -321,6 +321,26 @@ CONTROL_MESSAGES = {
 }
 
 
+RESTART_FOLLOW_UP = "yeniden baslattim ama sorun suruyor"
+
+ADVANCED_STEPS_BY_CATEGORY: dict[str, list[str]] = {
+    "Network & Access": [
+        "Başka bir ağda (ör. telefon hotspot'u) sorunun devam edip etmediğini deneyin; devam etmiyorsa sorun kurum ağındadır.",
+        "VPN istemcisinin güncel olduğunu kontrol edin ve aldığınız hata mesajının ekran görüntüsünü alın.",
+        "Düzelmezse 'Çözülmedi, kayıt aç' butonuyla kayıt açın; ekran görüntüsü ekibin işini hızlandırır.",
+    ],
+    "Hardware & Peripherals": [
+        "Cihazı tamamen kapatın, şarj/güç kablosunu çıkarıp 30 saniye bekleyin ve tekrar açın.",
+        "Aygıt Yöneticisi'nde ilgili cihazın yanında sarı uyarı işareti olup olmadığını kontrol edin; varsa sürücüyü güncelleyin.",
+        "Düzelmezse 'Çözülmedi, kayıt aç' butonuyla kayıt açın; cihazın model ve seri numarasını eklemeniz faydalı olur.",
+    ],
+}
+DEFAULT_ADVANCED_STEPS = [
+    "Sorunun ne zaman başladığını ve ekranda gördüğünüz hata mesajını not edin.",
+    "Düzelmezse 'Çözülmedi, kayıt aç' butonuyla kayıt açın; IT ekibi sizinle iletişime geçecek.",
+]
+
+
 def _is_control_message(text: str) -> bool:
     return " ".join(_normalize_text(text).split()) in CONTROL_MESSAGES
 
@@ -348,7 +368,7 @@ def find_issue_for_ticket(message: str, user_history_msgs: list[str]) -> tuple[s
     follow_ups: list[str] = []
     for prev in reversed(user_history_msgs):
         if _is_control_message(prev):
-            if " ".join(_normalize_text(prev).split()) == "yeniden baslattim ama sorun suruyor":
+            if " ".join(_normalize_text(prev).split()) == RESTART_FOLLOW_UP:
                 follow_ups.insert(0, prev)
             continue
         if any(k in _normalize_text(prev) for k in {"kayitlarim", "acik kayit"}):
@@ -492,9 +512,13 @@ def process_helpdesk_turn(
     elif _is_control_message(message):
         # Buton mesajlari ("Yeniden baslattim...") son bildirilen soruna aittir
         issue_text, _ = find_issue_for_ticket(message, user_history_msgs)
-        triage_data = classify_with_gemini(f"{issue_text} | {message}", "") or fallback_kb_match(
-            issue_text, ""
-        )
+        triage_data = classify_with_gemini(f"{issue_text} | {message}", "")
+        if not triage_data:
+            triage_data = fallback_kb_match(issue_text, "")
+            if " ".join(norm_msg.split()) == RESTART_FOLLOW_UP:
+                triage_data["steps"] = ADVANCED_STEPS_BY_CATEGORY.get(
+                    triage_data["category"], DEFAULT_ADVANCED_STEPS
+                )
     else:
         triage_data = classify_with_gemini(message, history_text) or fallback_kb_match(
             message, history_text
