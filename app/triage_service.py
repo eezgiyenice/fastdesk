@@ -309,6 +309,55 @@ def _sanitize_llm_output(raw_text: Optional[str]) -> Optional[dict]:
     }
 
 
+# Sorun anlatmayan, sadece akisi yoneten mesajlar (butonlar dahil)
+CONTROL_MESSAGES = {
+    "cozulmedi kayit ac",
+    "cozulmedi",
+    "acik kayitlarimi gor",
+    "yeni sorun bildir",
+    "sorunum cozuldu",
+    "tekrar dene",
+    "yeniden baslattim ama sorun suruyor",
+}
+
+
+def _is_control_message(text: str) -> bool:
+    return " ".join(_normalize_text(text).split()) in CONTROL_MESSAGES
+
+
+def _has_own_kb_match(text: str) -> bool:
+    tokens = _normalize_text(text).split()
+    for item in load_kb():
+        for kw in item.get("issue_keywords", "").split(","):
+            kw = " ".join(_normalize_text(kw).split())
+            if kw and _keyword_score(kw, tokens) > 0:
+                return True
+    return False
+
+
+def find_issue_for_ticket(message: str, user_history_msgs: list[str]) -> tuple[str, list[str]]:
+    """Kaydin hangi soruna ait oldugunu bulur.
+
+    Son mesaj kendi basina bir sorun anlatiyorsa ("Yazici calismiyor, kayit ac")
+    onu kullanir; sadece "cozulmedi" gibi bir mesajsa geriye dogru giderek
+    en son bildirilen sorunu ve ondan sonraki ek mesajlari dondurur.
+    """
+    if not _is_control_message(message) and _has_own_kb_match(message):
+        return message.strip(), []
+
+    follow_ups: list[str] = []
+    for prev in reversed(user_history_msgs):
+        if _is_control_message(prev):
+            if " ".join(_normalize_text(prev).split()) == "yeniden baslattim ama sorun suruyor":
+                follow_ups.insert(0, prev)
+            continue
+        if any(k in _normalize_text(prev) for k in {"kayitlarim", "acik kayit"}):
+            continue
+        return prev, follow_ups
+
+    return message.strip(), []
+
+
 def process_helpdesk_turn(
     session: Session,
     session_id: str,
@@ -398,17 +447,33 @@ def process_helpdesk_turn(
             "quick_replies": build_quick_replies("General IT", escalated=False, resolved_chat=True),
         }
 
-    # 3) Normal triage veya ticket eskalasyonu
+    # 3) "Yeni Sorun Bildir" butonu
+    if " ".join(norm_msg.split()) == "yeni sorun bildir":
+        reply_steps = ["Tabii, yaşadığın sorunu kısaca yazar mısın?"]
+        session.add(ChatMessage(
+            session_id=session_id,
+            employee_name=employee_name,
+            role="assistant",
+            content=reply_steps[0],
+        ))
+        session.commit()
+        return {
+            "session_id": session_id,
+            "reply_steps": reply_steps,
+            "category": "General IT",
+            "priority": "Low",
+            "escalated_to_ticket": False,
+            "ticket_id": None,
+            "quick_replies": [],
+        }
+
+    # 4) Normal triage veya ticket eskalasyonu
     user_history_msgs = [
         m.content.strip()
         for m in recent_msgs
         if m.role == "user" and m.content.strip()
     ]
     history_text = " ".join(user_history_msgs)
-    triage_data = classify_with_gemini(message, history_text) or fallback_kb_match(
-        message, history_text
-    )
-
     escalate_triggers = [
         "cozulmedi",
         "ticket",
@@ -418,16 +483,29 @@ def process_helpdesk_turn(
     ]
     should_escalate = any(t in norm_msg for t in escalate_triggers)
 
+    if should_escalate:
+        # Kayit, butonun/mesajin ait oldugu son soruna gore acilir
+        issue_text, follow_ups = find_issue_for_ticket(message, user_history_msgs)
+        triage_data = classify_with_gemini(issue_text, " ".join(follow_ups)) or fallback_kb_match(
+            issue_text, ""
+        )
+    elif _is_control_message(message):
+        # Buton mesajlari ("Yeniden baslattim...") son bildirilen soruna aittir
+        issue_text, _ = find_issue_for_ticket(message, user_history_msgs)
+        triage_data = classify_with_gemini(f"{issue_text} | {message}", "") or fallback_kb_match(
+            issue_text, ""
+        )
+    else:
+        triage_data = classify_with_gemini(message, history_text) or fallback_kb_match(
+            message, history_text
+        )
+
     ticket_id = None
     if should_escalate:
-        prior_user_issues = " | ".join(user_history_msgs)
-        if (
-            prior_user_issues
-            and message.strip().lower() not in prior_user_issues.lower()
-        ):
-            full_issue = f"{prior_user_issues} | Son mesaj: {message.strip()}"
-        else:
-            full_issue = prior_user_issues or message.strip()
+        parts = [issue_text] + follow_ups
+        if message.strip() != issue_text:
+            parts.append(f"Son mesaj: {message.strip()}")
+        full_issue = " | ".join(parts)
 
         now = utc_now()
         sla_hours, due_at = compute_due_at(triage_data["priority"], now)

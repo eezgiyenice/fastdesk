@@ -138,3 +138,36 @@ def test_kb_match_prefers_latest_message_over_history():
     assert fallback_kb_match("PIN / PUK kodu soruyor", history)["category"] == "Onboarding & SIM"
     # "ag" artik "baglanti" kelimesinin icinde eslesmiyor
     assert fallback_kb_match("Sağol bağlantı tamam", "")["category"] == "General IT"
+
+
+def test_ticket_uses_latest_issue_and_returns_quick_replies(client: TestClient, monkeypatch):
+    import app.triage_service as ts
+
+    monkeypatch.setattr(ts, "classify_with_gemini", lambda *a, **k: None)
+
+    def say(text):
+        res = client.post(
+            "/api/v1/helpdesk/chat",
+            json={"session_id": "s-mix", "employee_name": "Ezgi", "message": text},
+        )
+        assert res.status_code == 200
+        return res.json()
+
+    first = say("Outlook / şifre sorunu")
+    say("Yazıcı çalışmıyor")
+    assert say("Yeniden başlattım ama sorun sürüyor")["category"] == "Hardware & Peripherals"
+    assert "Çözülmedi, kayıt aç" in first["quick_replies"]
+    say("Çözülmedi, kayıt aç")
+    say("Açık Kayıtlarımı Gör")
+    say("SIM kart / hat çalışmıyor")
+    data = say("Çözülmedi, kayıt aç")
+    assert data["escalated_to_ticket"] is True
+    assert data["category"] == "Onboarding & SIM"
+
+    ticket = client.get("/api/v1/tickets").json()[0]
+    assert ticket["category"] == "Onboarding & SIM"
+    assert "Outlook" not in ticket["issue_description"]
+    assert "Açık Kayıtlarımı Gör" not in ticket["issue_description"]
+
+    stats = client.get("/api/v1/tickets/stats").json()
+    assert stats["total_tickets"] == 2  # yazici + SIM

@@ -370,9 +370,9 @@
       ]);
       if (statsRes.ok) {
         const stats = await statsRes.json();
-        document.getElementById("statTotal").textContent = stats.total ?? 0;
-        document.getElementById("statOpen").textContent = stats.open ?? 0;
-        document.getElementById("statResolved").textContent = stats.resolved ?? 0;
+        document.getElementById("statTotal").textContent = stats.total_tickets ?? 0;
+        document.getElementById("statOpen").textContent = stats.open_tickets ?? 0;
+        document.getElementById("statResolved").textContent = stats.resolved_tickets ?? 0;
       }
       if (listRes.ok) {
         const tickets = await listRes.json();
