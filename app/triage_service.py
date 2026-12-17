@@ -315,6 +315,7 @@ CONTROL_MESSAGES = {
     "cozulmedi",
     "acik kayitlarimi gor",
     "yeni sorun bildir",
+    "diger",
     "sorunum cozuldu",
     "tekrar dene",
     "yeniden baslattim ama sorun suruyor",
@@ -467,8 +468,8 @@ def process_helpdesk_turn(
             "quick_replies": build_quick_replies("General IT", escalated=False, resolved_chat=True),
         }
 
-    # 3) "Yeni Sorun Bildir" butonu
-    if " ".join(norm_msg.split()) == "yeni sorun bildir":
+    # 3) "Yeni Sorun Bildir" / "Diğer" butonu
+    if " ".join(norm_msg.split()) in {"yeni sorun bildir", "diger"}:
         reply_steps = ["Tabii, yaşadığın sorunu kısaca yazar mısın?"]
         session.add(ChatMessage(
             session_id=session_id,

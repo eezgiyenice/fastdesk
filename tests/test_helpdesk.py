@@ -186,3 +186,13 @@ def test_each_quick_reply_gets_its_own_answer():
     ]
     summaries = {fallback_kb_match(c, "")["summary"] for c in chips}
     assert len(summaries) == len(chips)
+
+
+def test_diger_button_asks_for_description(client: TestClient):
+    res = client.post(
+        "/api/v1/helpdesk/chat",
+        json={"session_id": "s-diger", "employee_name": "Ezgi", "message": "Diğer"},
+    )
+    data = res.json()
+    assert data["escalated_to_ticket"] is False
+    assert data["reply_steps"] == ["Tabii, yaşadığın sorunu kısaca yazar mısın?"]
