@@ -42,6 +42,7 @@ class TriageResponse(BaseModel):
     priority: str
     escalated_to_ticket: bool
     ticket_id: Optional[int] = None
+    quick_replies: list[str] = []
 
 
 class TicketStatusUpdate(BaseModel):
