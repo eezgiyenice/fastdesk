@@ -1,17 +1,32 @@
 import csv
 import json
+import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Optional
-from google import genai
-from google.genai import types
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from app.database import ChatMessage, Ticket, compute_due_at, utc_now
 
 KB_PATH = Path(__file__).resolve().parent.parent / "data" / "it_kb.csv"
+
+logger = logging.getLogger("fastdesk.triage")
+
+ALLOWED_CATEGORIES = {
+    "Network & Access",
+    "Email & Account",
+    "Hardware & Peripherals",
+    "Onboarding & SIM",
+    "General IT",
+}
+ALLOWED_PRIORITIES = {"Low", "Medium", "High", "Critical"}
+
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_TIMEOUT_MS = 20_000  # Gemini cevap vermezse istek sonsuza kadar beklemesin
+GEMINI_ATTEMPTS = 2  # 503/429 gibi gecici hatalarda bir kez daha dene
 
 TEAM_BY_CATEGORY: dict[str, str] = {
     "Network & Access": "Network & Security Ops",
@@ -67,18 +82,13 @@ def build_quick_replies(category: str, escalated: bool, resolved_chat: bool = Fa
 
 
 class LLMClassification(BaseModel):
+    # Not: Gemini semasi "examples" alanini kabul etmiyor; izinli degerler description'da.
     category: str = Field(
         ...,
-        examples=[
-            "Network & Access",
-            "Email & Account",
-            "Hardware & Peripherals",
-            "Onboarding & SIM",
-            "General IT",
-        ],
+        description="Network & Access | Email & Account | Hardware & Peripherals | Onboarding & SIM | General IT",
     )
-    priority: str = Field(..., examples=["Low", "Medium", "High", "Critical"])
-    summary: str = Field(..., examples=["VPN Bağlantı Hatası"])
+    priority: str = Field(..., description="Low | Medium | High | Critical")
+    summary: str = Field(..., description="3-7 kelimelik Türkçe özet, ör. VPN Bağlantı Hatası")
     steps: list[str] = Field(..., min_length=2, max_length=5)
     agent_brief: str = Field(
         default="Kullanıcı temel adımları denedi; servis logları, oturum durumu ve yetki/donanım koşulları incelenmeli.",
@@ -211,23 +221,81 @@ Yazım ve Sınıflandırma Kuralları:
 """
 
     try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=LLMClassification,
-                temperature=0.25,
-            ),
-        )
-        if response.text:
-            parsed = LLMClassification.model_validate_json(response.text)
-            return parsed.model_dump()
-    except Exception:
+        # Paket yuklu degilse uygulama cokmesin, KB fallback ile devam etsin
+        from google import genai
+        from google.genai import types
+    except ImportError:
+        logger.warning("google-genai paketi yuklu degil; KB fallback kullaniliyor.")
         return None
 
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+    )
+
+    for attempt in range(1, GEMINI_ATTEMPTS + 1):
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=LLMClassification,
+                    temperature=0.25,
+                ),
+            )
+            result = _sanitize_llm_output(response.text)
+            if result:
+                return result
+            logger.warning("Gemini gecersiz/bos cevap dondu (deneme %s): %r", attempt, response.text)
+        except Exception as exc:
+            logger.warning("Gemini istegi basarisiz (deneme %s): %s", attempt, exc)
+
+        if attempt < GEMINI_ATTEMPTS:
+            time.sleep(1.5)
+
     return None
+
+
+def _sanitize_llm_output(raw_text: Optional[str]) -> Optional[dict]:
+    """Gemini cevabini kati dogrulama yerine duzelterek kabul eder.
+
+    Eskiden agent_brief 450 karakteri ya da steps 5 maddeyi astiginda
+    ValidationError olusuyor ve cevap sessizce cope gidiyordu.
+    """
+    if not raw_text:
+        return None
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    steps = [str(s).strip() for s in (data.get("steps") or []) if str(s).strip()]
+    summary = str(data.get("summary") or "").strip()
+    if len(steps) < 2 or not summary:
+        return None
+
+    category = str(data.get("category") or "").strip()
+    if category not in ALLOWED_CATEGORIES:
+        category = "General IT"
+
+    priority = str(data.get("priority") or "").strip().capitalize()
+    if priority not in ALLOWED_PRIORITIES:
+        priority = "Medium"
+
+    agent_brief = str(data.get("agent_brief") or "").strip()
+    if not agent_brief:
+        agent_brief = LLMClassification.model_fields["agent_brief"].default
+
+    return {
+        "category": category,
+        "priority": priority,
+        "summary": summary[:120],
+        "steps": steps[:5],
+        "agent_brief": agent_brief[:450],
+    }
 
 
 def process_helpdesk_turn(

@@ -90,3 +90,40 @@ def test_ticket_lifecycle_and_stats(client: TestClient):
     stats_after = client.get("/api/v1/tickets/stats").json()
     assert stats_after["open_tickets"] == 0
     assert stats_after["resolved_tickets"] == 1
+
+def test_sanitize_llm_output_clamps_instead_of_dropping():
+    import json
+    from app.triage_service import _sanitize_llm_output
+
+    raw = json.dumps({
+        "category": "Bilinmeyen Kategori",
+        "priority": "high",
+        "summary": "VPN Bağlantı Hatası",
+        "steps": ["a", "b", "c", "d", "e", "f", "g"],
+        "agent_brief": "x" * 900,
+    })
+    result = _sanitize_llm_output(raw)
+    assert result is not None
+    assert result["category"] == "General IT"
+    assert result["priority"] == "High"
+    assert len(result["steps"]) == 5
+    assert len(result["agent_brief"]) == 450
+
+    assert _sanitize_llm_output("bozuk json {") is None
+    assert _sanitize_llm_output(json.dumps({"summary": "x", "steps": ["tek"]})) is None
+
+
+def test_chat_falls_back_to_kb_when_gemini_fails(client: TestClient, monkeypatch):
+    import app.triage_service as ts
+
+    monkeypatch.setattr(ts, "classify_with_gemini", lambda *a, **k: None)
+    res = client.post(
+        "/api/v1/helpdesk/chat",
+        json={
+            "session_id": "test-session-3",
+            "employee_name": "Ezgi Yenice",
+            "message": "Outlook senkronize olmuyor",
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["category"] == "Email & Account"

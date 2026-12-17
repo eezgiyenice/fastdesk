@@ -275,7 +275,7 @@
           chip.type = "button";
           chip.className = "chip-btn";
           chip.textContent = label;
-          chip.onclick = () => sendTextDirectly(label);
+          chip.onclick = () => sendTextDirectly(label === "Tekrar Dene" ? lastUserMessage : label);
           chipsWrap.appendChild(chip);
         });
         div.appendChild(chipsWrap);
@@ -312,6 +312,8 @@
       showWelcome();
     }
 
+    let lastUserMessage = "";
+
     async function sendTextDirectly(text) {
       const employeeName = document.getElementById("employeeName").value.trim() || "Ezgi Yenice";
       const sessionId = document.getElementById("sessionId").value.trim() || "session-101";
@@ -320,6 +322,7 @@
 
       if (!text || !text.trim()) return;
 
+      lastUserMessage = text.trim();
       appendMessage("user", text.trim());
       sendBtn.disabled = true;
       typing.style.display = "block";
