@@ -103,36 +103,47 @@ def load_kb() -> list[dict]:
         return list(csv.DictReader(f))
 
 
+def _keyword_score(keyword: str, tokens: list[str]) -> int:
+    """Anahtar kelimeyi tam kelime (veya kelime oneki) olarak arar.
+
+    Eskiden "ag" gibi kisa anahtarlar "baglanmiyor" icinde de bulunuyordu.
+    """
+    kw_tokens = keyword.split()
+    if not kw_tokens:
+        return 0
+    if len(kw_tokens) > 1:  # "yeni personel" gibi cok kelimeli anahtarlar
+        joined = " ".join(tokens)
+        return 2 if f" {keyword} " in f" {joined} " else 0
+    if keyword in tokens:
+        return 2
+    if len(keyword) >= 3 and any(tok.startswith(keyword) for tok in tokens):
+        return 1  # sifre -> sifremi, outlook -> outlooku
+    return 0
+
+
 def fallback_kb_match(message: str, history_text: str) -> dict:
-    combined = _normalize_text(f"{history_text} {message}")
-    tokens = set(combined.split())
+    msg_tokens = _normalize_text(message).split()
+    history_tokens = _normalize_text(history_text).split()
+    tokens = set(msg_tokens) | set(history_tokens)
     kb_items = load_kb()
 
-    best_item = None
-    best_score = 0
+    def best_match(search_tokens: list[str]) -> tuple[Optional[dict], int]:
+        best_item, best_score = None, 0
+        for item in kb_items:
+            raw_keywords = [
+                " ".join(_normalize_text(k).split())
+                for k in item.get("issue_keywords", "").split(",")
+                if k.strip()
+            ]
+            score = sum(_keyword_score(kw, search_tokens) for kw in raw_keywords)
+            if score > best_score:
+                best_item, best_score = item, score
+        return best_item, best_score
 
-    for item in kb_items:
-        raw_keywords = [
-            _normalize_text(k).strip()
-            for k in item.get("issue_keywords", "").split(",")
-            if k.strip()
-        ]
-        score = 0
-        for kw in raw_keywords:
-            if not kw:
-                continue
-            if kw in combined:
-                score += 2
-            elif any(
-                tok.startswith(kw) or kw.startswith(tok)
-                for tok in tokens
-                if len(tok) >= 3
-            ):
-                score += 1
-
-        if score > best_score:
-            best_score = score
-            best_item = item
+    # Once sadece son mesaja bak; eslesme yoksa onceki mesajlara don
+    best_item, best_score = best_match(msg_tokens)
+    if best_score == 0:
+        best_item, best_score = best_match(history_tokens)
 
     if best_item and best_score > 0:
         raw_steps = [

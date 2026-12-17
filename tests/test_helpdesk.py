@@ -127,3 +127,14 @@ def test_chat_falls_back_to_kb_when_gemini_fails(client: TestClient, monkeypatch
     )
     assert res.status_code == 200
     assert res.json()["category"] == "Email & Account"
+
+
+def test_kb_match_prefers_latest_message_over_history():
+    from app.triage_service import fallback_kb_match
+
+    history = "VPN baglanmiyor ag erisimi yok Wi-Fi bağlı ama internete çıkmıyor"
+    assert fallback_kb_match("Outlook / şifre sorunu", history)["category"] == "Email & Account"
+    assert fallback_kb_match("Yazıcı çalışmıyor", history)["category"] == "Hardware & Peripherals"
+    assert fallback_kb_match("PIN / PUK kodu soruyor", history)["category"] == "Onboarding & SIM"
+    # "ag" artik "baglanti" kelimesinin icinde eslesmiyor
+    assert fallback_kb_match("Sağol bağlantı tamam", "")["category"] == "General IT"
